@@ -27,7 +27,23 @@ https://learn.microsoft.com/en-us/graph/mailbox-import-export-concept-overview
 When exporting, messages are saved as JSON files with metadata (including original message ID, received date/time, etc.) in a separate metadata file.
 When importing, the script scans all folders under the ImportPath and imports messages to the corresponding folders in the target mailbox.
 
+SourceArchive and TargetArchive select the online archive of the specified mailbox.
+With an archive switch, folder paths use the mailbox import/export folder API.
+"Archive" selects the folder named Archive; "@MailboxRoot" selects the mailbox root.
+Use IncludeSubfolders to process a folder's descendants.
+With SourceArchive and no TargetMailbox or ExportPath, items are copied to the
+source mailbox's primary mailbox. Specifying ExportPath alone exports only to disk.
+Item failures are logged and counted while processing continues. Imports create new
+items; rerunning a partial copy can create duplicates of already imported items.
+Archive discovery requires User.Read.All. Folder access requires MailboxFolder.Read
+or MailboxFolder.Read.All, and creating folders requires the corresponding ReadWrite permission.
+Import and export also require the applicable MailboxItem permissions.
+
 See https://github.com/David-Barrett-MS/PowerShell/wiki/ImportExport%E2%80%90Messages.ps1 for details and usage instructions.
+
+.PREREQUISITES
+Grant the appropriate Microsoft Graph MailboxItem and mailbox-folder permissions.
+Online archive discovery also requires User.Read.All.
 
 .EXAMPLE
 
@@ -39,6 +55,12 @@ See https://github.com/David-Barrett-MS/PowerShell/wiki/ImportExport%E2%80%90Mes
 
 # Import messages from the file system to a target mailbox
 .\ImportExport-Messages.ps1 -AppId $clientId -TenantId $tenantId -AppSecretKey $secretKey -TargetMailbox $TargetMailbox -ImportPath "C:\temp\mbxexport" -CreateFolders
+
+# Export an online archive and its subfolders
+.\ImportExport-Messages.ps1 -AppId $clientId -TenantId $tenantId -AppSecretKey $secretKey -SourceMailbox $SourceMailbox -SourceArchive -Folders @("@MailboxRoot") -IncludeSubfolders -ExportPath "C:\temp\archive"
+
+# Copy the Archive folder from an online archive back to the same user's primary mailbox
+.\ImportExport-Messages.ps1 -AppId $clientId -TenantId $tenantId -AppSecretKey $secretKey -SourceMailbox $SourceMailbox -SourceArchive -Folders @("Archive")
 #>
 
 
@@ -48,9 +70,17 @@ param (
     [ValidateNotNullOrEmpty()]
     [string]$AppId,
 
-    [Parameter(Mandatory=$False,HelpMessage="Application secret key (obtained when registering the application in Azure AD).  If not specified, delegate permissions are assumed.")]
+    [Parameter(Mandatory=$False,HelpMessage="Application secret key as a String or SecureString (obtained when registering the application in Azure AD). If not specified, delegate permissions are assumed.")]
     [ValidateNotNullOrEmpty()]
-    [string]$AppSecretKey,
+    [ValidateScript({
+        if ($_ -isnot [string] -and $_ -isnot [System.Security.SecureString])
+        {
+            throw "AppSecretKey must be a String or SecureString."
+        }
+        if ($_.Length -eq 0) { throw "AppSecretKey must not be empty." }
+        return $true
+    })]
+    [object]$AppSecretKey,
 
     [Parameter(Mandatory=$False,HelpMessage="Redirect Url (specified when registering the application in Azure AD, use localhost).  Required for delegate permissions.")]
     [ValidateNotNullOrEmpty()]
@@ -86,7 +116,7 @@ param (
     [Parameter(Mandatory=$False,HelpMessage="Source mailbox is archive mailbox (not primary).")]
     [switch]$SourceArchive,
 
-    [Parameter(Mandatory=$False,HelpMessage="Target mailbox (required if importing items to another mailbox or from file system).")]
+    [Parameter(Mandatory=$False,HelpMessage="Target mailbox. With SourceArchive and no ExportPath, defaults to the source mailbox's primary mailbox.")]
     [ValidateNotNullOrEmpty()]
     [string]$TargetMailbox = "",
 
@@ -131,8 +161,16 @@ param (
 
 )
 
-$script:ScriptVersion = "1.0.4"
+$script:ScriptVersion = "1.0.7"
 $scriptStartTime = [DateTime]::Now
+$defaultTargetMailbox = $false
+
+if ($SourceArchive -and !$TargetArchive -and [string]::IsNullOrEmpty($TargetMailbox) -and
+    [string]::IsNullOrEmpty($ExportPath) -and [string]::IsNullOrEmpty($ImportPath))
+{
+    $TargetMailbox = $SourceMailbox
+    $defaultTargetMailbox = $true
+}
 
 # Parameter validation
 if (![String]::IsNullOrEmpty($ImportPath))
@@ -164,7 +202,9 @@ Function UpdateDetailsWithCallingMethod([string]$Details)
     # Update the log message with details of the function that logged it
     $timeInfo = "$([DateTime]::Now.ToShortDateString()) $([DateTime]::Now.ToLongTimeString())"
     $callingFunction = (Get-PSCallStack)[2].Command # The function we are interested in will always be frame 2 on the stack
-    if (![String]::IsNullOrEmpty($callingFunction))
+
+    # Only add function name if it's actually a function (not a script file)
+    if (![String]::IsNullOrEmpty($callingFunction) -and $callingFunction -notlike "*.ps1")
     {
         return "$timeInfo [$callingFunction] $Details"
     }
@@ -195,12 +235,33 @@ Log "$($MyInvocation.MyCommand.Name) version $($script:ScriptVersion) starting"
 <# Logging.ps1 %FUNCTIONS_END% #>
 
 <# Auth.ps1 %FUNCTIONS_START% #>
+function GetAppSecretKeyValue([object]$Secret)
+{
+    if ($Secret -is [string] -and $Secret.Length -gt 0) { return $Secret }
+    if ($Secret -isnot [System.Security.SecureString] -or $Secret.Length -eq 0)
+    {
+        throw "AppSecretKey must be a nonempty String or SecureString."
+    }
+
+    $secretPointer = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($Secret)
+    try
+    {
+        return [System.Runtime.InteropServices.Marshal]::PtrToStringBSTR($secretPointer)
+    }
+    finally
+    {
+        [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($secretPointer)
+    }
+}
+
 function GetAppAuthToken()
 {
     # Acquire token for application permissions
-    $body = @{grant_type="client_credentials";scope="https://graph.microsoft.com/.default";client_id=$AppId;client_secret=$AppSecretKey}
+    $body = @{grant_type="client_credentials";scope="https://graph.microsoft.com/.default";client_id=$AppId}
     try
     {
+        # Convert only at the token request boundary; never replace the caller's secret.
+        $body.client_secret = GetAppSecretKeyValue $AppSecretKey
         $script:oauth = Invoke-RestMethod -Method Post -Uri https://login.microsoftonline.com/$TenantId/oauth2/v2.0/token -Body $body
         $script:token_expires = (Get-Date).AddSeconds($oauth.expires_in)
     }
@@ -210,6 +271,10 @@ function GetAppAuthToken()
         $Error[0]
         exit # Failed to obtain a token
     }
+    finally
+    {
+        $body.Remove("client_secret")
+    }
     $script:graphBaseUrl = "https://graph.microsoft.com/v1.0/users/$User/"
 }
 
@@ -217,7 +282,7 @@ function RenewOAuthToken()
 {
     # If using app flow, we just obtain a new token
 
-    if (![String]::IsNullOrEmpty($AppSecretKey))
+    if ($null -ne $AppSecretKey)
     {
         GetAppAuthToken
         return
@@ -247,20 +312,21 @@ function UpdateHeaders()
     }
 
     # Prepare the request headers
-    if ($null -eq $script:headers -or $script.headers.Count -eq 0)
+    if ($null -eq $script:headers -or $script:headers.Count -eq 0)
     {
         $script:headers = @{
             'Authorization'  = "$($oauth.token_type) $($oauth.access_token)";
             'Content-Type'   = 'application/json';
         }    
     }
+    $script:headers["Authorization"] = "$($oauth.token_type) $($oauth.access_token)"
 }
 
 
 
 ## Authentication
 
-if ([String]::IsNullOrEmpty($AppSecretKey))
+if ($null -eq $AppSecretKey)
 {
     # Acquire auth code (needed to request token)
     $authUrl = "https://login.microsoftonline.com/$TenantId/oauth2/v2.0/authorize?client_id=$AppId&response_type=code&redirect_uri=$RedirectUrl&response_mode=query&scope=openid%20profile%20email%20offline_access%20"
@@ -305,13 +371,59 @@ Log "Successfully obtained OAuth token"
 <# Graph.ps1 %FUNCTIONS_START% #>
 
 $script:traceFile = "$($MyInvocation.InvocationName).trace"
-function TraceInvokeRestMethod($method, $url, $body)
+function GetGraphErrorResponse([System.Management.Automation.ErrorRecord]$ErrorRecord)
+{
+    $response = $ErrorRecord.Exception.Response
+    if ($null -eq $response) { return $null }
+    $responseHeaders = @{}
+    if ($response.Headers -is [System.Net.WebHeaderCollection])
+    {
+        foreach ($name in $response.Headers.AllKeys) { $responseHeaders[$name] = $response.Headers[$name] }
+    }
+    else
+    {
+        foreach ($header in $response.Headers.GetEnumerator()) { $responseHeaders[$header.Key] = $header.Value -join ", " }
+    }
+    if ($null -ne $response.Content -and $null -ne $response.Content.Headers)
+    {
+        foreach ($header in $response.Content.Headers.GetEnumerator()) { $responseHeaders[$header.Key] = $header.Value -join ", " }
+    }
+    $content = $ErrorRecord.ErrorDetails.Message
+    if ([string]::IsNullOrEmpty($content))
+    {
+        if ($null -ne $response.Content)
+        {
+            try { $content = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult() }
+            catch { $content = "" }
+        }
+        elseif ($response -is [System.Net.HttpWebResponse])
+        {
+            try
+            {
+                $reader = [System.IO.StreamReader]::new($response.GetResponseStream())
+                try { $content = $reader.ReadToEnd() }
+                finally { $reader.Dispose() }
+            }
+            catch { $content = "" }
+        }
+    }
+    $status = [int]$response.StatusCode
+    $description = $response.ReasonPhrase
+    if ([string]::IsNullOrEmpty($description)) { $description = $response.StatusDescription }
+    $rawContent = "HTTP $status $description`r`n"
+    foreach ($name in $responseHeaders.Keys) { $rawContent += "${name}: $($responseHeaders[$name])`r`n" }
+    $rawContent += "`r`n$content"
+    return [PSCustomObject]@{ StatusCode = $status; Headers = $responseHeaders; Content = $content; RawContent = $rawContent }
+}
+
+# Full responses and caller-managed redirects are opt-in; existing calls still return content.
+function TraceInvokeRestMethod($method, $url, $body, [switch]$ReturnResponse, [switch]$NoRedirect)
 {
     UpdateHeaders
     Write-Verbose "Calling URL: $url"
     if ($TraceGraphCalls)
     {
-        Add-Content -Path $script:traceFile -Value "$method $url"
+        Add-Content -Path $script:traceFile -Value "$method $url" -Encoding UTF8
     }
     try
     {
@@ -322,27 +434,32 @@ function TraceInvokeRestMethod($method, $url, $body)
             Headers = $script:headers
             ContentType = "application/json"
             MaximumRedirection = 0  # Disable automatic redirects so we can handle them manually
+            UseBasicParsing = $true
         }
         if ($PSVersionTable.PSVersion -ge [version]7.4)
         {
             # PowerShell 7.4+ supports ConnectionTimeoutSeconds
             $invokeParameters.ConnectionTimeoutSeconds = $ConnectionTimeout
         }
+        elseif ($ReturnResponse)
+        {
+            $invokeParameters.TimeoutSec = $ConnectionTimeout
+        }
 
         # Write request headers, excluding Authorization
         if ($TraceGraphCalls)
         {
             $invokeParameters.Headers.GetEnumerator() | Where-Object { $_.Key -ne "Authorization" } | ForEach-Object {
-                "$($_.Key): $($_.Value)" | out-file $script:traceFile -Append
+                "$($_.Key): $($_.Value)" | out-file $script:traceFile -Append -Encoding UTF8
             }
-            "Date: $([datetime]::UtcNow.ToString('r'))" | out-file $script:traceFile -Append
+            "Date: $([datetime]::UtcNow.ToString('r'))" | out-file $script:traceFile -Append -Encoding UTF8
         }
 
         if ($method -eq "POST" -or $method -eq "PATCH")
         {            
             if ($TraceGraphCalls)
             {
-                "`r`n$body" | out-file $script:traceFile -Append
+                "`r`n$body" | out-file $script:traceFile -Append -Encoding UTF8
             }
             $invokeParameters.Body = $body
         }
@@ -354,15 +471,29 @@ function TraceInvokeRestMethod($method, $url, $body)
 
         if ($TraceGraphCalls)
         {
-            "" | out-file $script:traceFile -Append
-            $result.RawContent | out-file $script:traceFile -Append
-            "`r`n" | out-file $script:traceFile -Append
+            "" | out-file $script:traceFile -Append -Encoding UTF8
+            $result.RawContent | out-file $script:traceFile -Append -Encoding UTF8
+            "`r`n" | out-file $script:traceFile -Append -Encoding UTF8
         }
     }
     catch
     {
+        if ($ReturnResponse -and ($NoRedirect -or !$_.Exception.Response -or $_.Exception.Response.StatusCode -ne 308))
+        {
+            $errorResponse = GetGraphErrorResponse $_
+            if ($TraceGraphCalls)
+            {
+                "" | out-file $script:traceFile -Append -Encoding UTF8
+                if ($null -ne $errorResponse) { $errorResponse.RawContent | out-file $script:traceFile -Append -Encoding UTF8 }
+                else { $_ | out-file $script:traceFile -Append -Encoding UTF8 }
+                "`r`n" | out-file $script:traceFile -Append -Encoding UTF8
+            }
+            if ($null -ne $errorResponse) { return $errorResponse }
+            throw
+        }
+
         # Check for HTTP 308 Permanent Redirect (archive mailbox redirect)
-        if ($_.Exception.Response -and $_.Exception.Response.StatusCode -eq 308)
+        if (!$NoRedirect -and $_.Exception.Response -and $_.Exception.Response.StatusCode -eq 308)
         {
             $redirectUrl = $_.Exception.Response.Headers['Location']
             if ($redirectUrl)
@@ -371,15 +502,15 @@ function TraceInvokeRestMethod($method, $url, $body)
                 
                 if ($TraceGraphCalls)
                 {
-                    "" | out-file $script:traceFile -Append
-                    "HTTP 308 Permanent Redirect" | out-file $script:traceFile -Append
-                    "Location: $redirectUrl" | out-file $script:traceFile -Append
-                    "Following redirect..." | out-file $script:traceFile -Append
-                    "`r`n" | out-file $script:traceFile -Append
+                    "" | out-file $script:traceFile -Append -Encoding UTF8
+                    "HTTP 308 Permanent Redirect" | out-file $script:traceFile -Append -Encoding UTF8
+                    "Location: $redirectUrl" | out-file $script:traceFile -Append -Encoding UTF8
+                    "Following redirect..." | out-file $script:traceFile -Append -Encoding UTF8
+                    "`r`n" | out-file $script:traceFile -Append -Encoding UTF8
                 }
                 
                 # Follow the redirect by making a new request
-                return TraceInvokeRestMethod $method $redirectUrl $body
+                return TraceInvokeRestMethod $method $redirectUrl $body -ReturnResponse:$ReturnResponse
             }
         }
         
@@ -389,13 +520,13 @@ function TraceInvokeRestMethod($method, $url, $body)
             if ($result) {
                 # If the result contains raw content, log it to the trace file
                 if ($result.RawContent) {
-                    "" | out-file $script:traceFile -Append
-                    $result.RawContent | out-file $script:traceFile -Append
-                    "`r`n" | out-file $script:traceFile -Append
+                    "" | out-file $script:traceFile -Append -Encoding UTF8
+                    $result.RawContent | out-file $script:traceFile -Append -Encoding UTF8
+                    "`r`n" | out-file $script:traceFile -Append -Encoding UTF8
                 }
                 else {
                     # If raw content is not available, log the entire result object
-                    $result | out-file $script:traceFile -Append
+                    $result | out-file $script:traceFile -Append -Encoding UTF8
                 }                
             }
             else {
@@ -407,9 +538,9 @@ function TraceInvokeRestMethod($method, $url, $body)
                     if ($headers -and $headers.Key.Count -gt 0) {
                         for ($i=0; $i -lt $headers.Key.Count; $i++)
                         {
-                            "$($headers.Key[$i]): $($headers.Value[$i])" | out-file $script:traceFile -Append
+                            "$($headers.Key[$i]): $($headers.Value[$i])" | out-file $script:traceFile -Append -Encoding UTF8
                         }
-                        "" | out-file $script:traceFile -Append
+                        "" | out-file $script:traceFile -Append -Encoding UTF8
                     }
                     else {
                         # Log a message if no response headers are returned
@@ -422,7 +553,7 @@ function TraceInvokeRestMethod($method, $url, $body)
                 }                
             }
             # Log the error object to the trace file
-            $Error[0] | out-file $script:traceFile -Append
+            $Error[0] | out-file $script:traceFile -Append -Encoding UTF8
         }
         Log "$method failed to URL: $url" Red
         if ($Error[0].ErrorDetails.Message)
@@ -439,11 +570,111 @@ function TraceInvokeRestMethod($method, $url, $body)
         }
         return $null
     }
+    if ($ReturnResponse) { return $result }
     return $result.Content
 }
 
-function GET($url)
+function ResolveGraphRequestUrl([string]$Url, [string]$BaseUrl, [scriptblock]$ValidateUrl)
 {
+    $target = $null
+    if (![Uri]::TryCreate($Url, [UriKind]::Absolute, [ref]$target))
+    {
+        if ([string]::IsNullOrEmpty($BaseUrl)) { throw "An absolute Graph URL is required." }
+        $target = [Uri]::new([Uri]$BaseUrl, $Url)
+    }
+    if ($target.Scheme -ne "https" -or $target.Host -ne "graph.microsoft.com" -or
+        !$target.IsDefaultPort -or $target.UserInfo -or $target.Fragment)
+    {
+        throw "Rejected an unsafe Graph redirect or pagination URL."
+    }
+    if ($null -ne $ValidateUrl) { $null = & $ValidateUrl $target.AbsoluteUri }
+    return $target.AbsoluteUri
+}
+
+# RequestOptions enables strict JSON responses, bounded redirects and per-response observation.
+# Supported keys: MaxRedirects, ValidateUrl, OnResponse, OnRedirect.
+# ValidateUrl must throw to reject a URL.
+function InvokeGraphRequest([string]$method, [string]$url, [object]$body, [hashtable]$RequestOptions)
+{
+    if ($null -eq $RequestOptions) { $RequestOptions = @{} }
+    $redirectLimit = 10
+    if ($RequestOptions.ContainsKey("MaxRedirects")) { $redirectLimit = [int]$RequestOptions.MaxRedirects }
+    if ($redirectLimit -lt 0 -or $redirectLimit -gt 50) { throw "MaxRedirects must be between 0 and 50." }
+    $urlToGet = ResolveGraphRequestUrl $url -ValidateUrl $RequestOptions.ValidateUrl
+    $initialUrl = $urlToGet
+    $visited = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    for ($hop = 0; $hop -le $redirectLimit; $hop++)
+    {
+        if (!$visited.Add($urlToGet)) { throw "Graph redirect loop at $urlToGet" }
+        $clientRequestId = [Guid]::NewGuid().ToString()
+        $started = [DateTime]::UtcNow
+        $response = $null
+        $responseHeaders = @{}
+        $transportError = $null
+        try
+        {
+            if ($null -eq $script:headers) { $script:headers = @{ "Content-Type" = "application/json" } }
+            $script:headers["client-request-id"] = $clientRequestId
+            $script:headers["return-client-request-id"] = "true"
+            $response = TraceInvokeRestMethod $method $urlToGet $body -ReturnResponse -NoRedirect
+            foreach ($name in $response.Headers.Keys) { $responseHeaders[$name] = $response.Headers[$name] -join ", " }
+        }
+        catch { $transportError = $_.Exception.Message }
+        $record = [PSCustomObject]@{
+            StartedUtc = $started.ToString("o")
+            FinishedUtc = [DateTime]::UtcNow.ToString("o")
+            Method = $method
+            Url = $urlToGet
+            ClientRequestId = $clientRequestId
+            Status = $(if ($null -ne $response) { [int]$response.StatusCode } else { $null })
+            Headers = $(if ($null -ne $response) { $responseHeaders } else { $null })
+            Body = $(if ($null -ne $response) { [string]$response.Content } else { $null })
+            TransportError = $transportError
+        }
+        if ($null -ne $RequestOptions.OnResponse) { $null = & $RequestOptions.OnResponse $record }
+        if ($transportError) { throw "Transport failure for ${urlToGet}: $transportError" }
+        $data = $null
+        if ($record.Status -ne 308 -and ![string]::IsNullOrWhiteSpace($record.Body))
+        {
+            try { $data = ConvertFrom-Json -InputObject $record.Body -ErrorAction Stop }
+            catch { throw "HTTP $($record.Status) returned invalid JSON at $urlToGet." }
+        }
+        $redirect = $null
+        if ($record.Status -eq 308)
+        {
+            $redirect = $responseHeaders["Location"]
+            if ([string]::IsNullOrWhiteSpace($redirect)) { throw "HTTP 308 without a Location header at $urlToGet" }
+        }
+        elseif ($data.error.code -eq "ErrorArchiveFolderMovedPermanently")
+        {
+            $redirect = $data.error.message
+            if ([string]::IsNullOrWhiteSpace($redirect)) { throw "Archive-moved error without a redirect URL at $urlToGet" }
+        }
+        if ($redirect)
+        {
+            $nextUrl = ResolveGraphRequestUrl $redirect $urlToGet -ValidateUrl $RequestOptions.ValidateUrl
+            if ($hop -ge $redirectLimit) { throw "Exceeded MaxRedirects ($redirectLimit) for $initialUrl" }
+            if ($visited.Contains($nextUrl)) { throw "Graph redirect loop at $nextUrl" }
+            if ($null -ne $RequestOptions.OnRedirect) { $null = & $RequestOptions.OnRedirect $urlToGet $nextUrl }
+            LogVerbose "Following Graph redirect: $urlToGet -> $nextUrl"
+            $urlToGet = $nextUrl
+            continue
+        }
+        if ($record.Status -lt 200 -or $record.Status -ge 300 -or $null -ne $data.error -or
+            ($record.Status -eq 200 -and $null -eq $data))
+        {
+            throw "$method failed: HTTP $($record.Status), code '$($data.error.code)', URL $urlToGet."
+        }
+        return [PSCustomObject]@{
+            Data = $data; Url = $urlToGet; RequestUrl = $initialUrl
+            Status = $record.Status; Headers = $responseHeaders; Body = $record.Body
+        }
+    }
+}
+
+function GET($url, [hashtable]$RequestOptions)
+{
+    if ($null -ne $RequestOptions) { return InvokeGraphRequest "GET" $url $null $RequestOptions }
     Write-Verbose "Calling URL: $url"
     try
     {
@@ -467,7 +698,10 @@ function POST($url, $body, $contentType="application/json")
     catch
     {
         Write-Host "POST failed to URL: $url" -ForegroundColor Red
+        return $null
     }
+    # Return result or empty string (HTTP 202 with no content is success)
+    if ($null -eq $result) { return "" }
     return $result
 }
 
@@ -495,7 +729,10 @@ function DELETE($url)
     catch
     {
         Write-Host "DELETE failed at URL: $url" -ForegroundColor Red
+        return $null
     }
+    # Return result or empty string (HTTP 204 with no content is success)
+    if ($null -eq $result) { return "" }
     return $result
 }
 
@@ -505,6 +742,162 @@ function rawGET($url)
 }
 
 <# Graph.ps1 %FUNCTIONS_END% #>
+
+function Get-MailboxContext([string]$Mailbox, [bool]$Archive)
+{
+    $context = @{ MailboxId = $Mailbox; Archive = $Archive; Tenant = $null }
+    if (!$Archive -and $Mailbox -ne "me") { return $context }
+
+    $userPath = if ($Mailbox -eq "me") { "me" } else { "users/$([Uri]::EscapeDataString($Mailbox))" }
+    $url = "https://graph.microsoft.com/beta/$userPath/settings/exchange"
+    $settings = (GET $url -RequestOptions @{}).Data
+    if (!$Archive)
+    {
+        $primaryId = [string]$settings.primaryMailboxId
+        if ($primaryId -notmatch '^MBX:[0-9a-fA-F-]{36}@[0-9a-fA-F-]{36}$')
+        {
+            throw "Exchange settings did not return a valid primary mailbox ID for $Mailbox."
+        }
+        $context.MailboxId = $primaryId
+        return $context
+    }
+    $archiveId = [string]$settings.inPlaceArchiveMailboxId
+    if ($archiveId -notmatch '^MBX:(?<archive>[0-9a-fA-F-]{36})@(?<tenant>[0-9a-fA-F-]{36})$')
+    {
+        throw "Exchange settings did not return a valid in-place archive mailbox ID for $Mailbox."
+    }
+    $archiveGuid = [Guid]::Empty
+    $tenantGuid = [Guid]::Empty
+    if (![Guid]::TryParse($Matches.archive, [ref]$archiveGuid) -or $archiveGuid -eq [Guid]::Empty -or
+        ![Guid]::TryParse($Matches.tenant, [ref]$tenantGuid) -or $tenantGuid -eq [Guid]::Empty)
+    {
+        throw "Exchange settings returned invalid archive or tenant GUIDs for $Mailbox."
+    }
+    $configuredTenant = [Guid]::Empty
+    if ([Guid]::TryParse($TenantId, [ref]$configuredTenant) -and $configuredTenant -ne $tenantGuid)
+    {
+        throw "The discovered archive tenant does not match TenantId for $Mailbox."
+    }
+    if ($archiveId -eq $settings.primaryMailboxId) { throw "The archive and primary mailbox IDs are identical for $Mailbox." }
+    $context.MailboxId = $archiveId
+    $context.Tenant = $tenantGuid.ToString()
+    Log "Using online archive for ${Mailbox}: $archiveId"
+    return $context
+}
+
+function Get-AdminMailboxUrl([hashtable]$Context)
+{
+    return "https://graph.microsoft.com/beta/admin/exchange/mailboxes/$($Context.MailboxId)"
+}
+
+function Invoke-AdminRequest([string]$Method, [string]$Url, [object]$Body, [hashtable]$Context, [int]$MaxRedirects = 10)
+{
+    $tenant = $Context.Tenant
+    $expectedMailbox = $Context.MailboxId
+    $validator = {
+        param([string]$RequestUrl)
+        $path = [Uri]::UnescapeDataString(([Uri]$RequestUrl).AbsolutePath)
+        if ($path -notmatch '^/beta/admin/exchange/mailboxes/(?<mailbox>[^/]+)(?:/|$)')
+        {
+            throw "Unexpected mailbox import/export URL."
+        }
+        $routedMailbox = $Matches.mailbox
+        if ($tenant)
+        {
+            if ($routedMailbox -notmatch "^MBX:[0-9a-fA-F-]{36}@$([Regex]::Escape($tenant))$")
+            {
+                throw "Archive request targets a mailbox outside the discovered tenant."
+            }
+        }
+        elseif ($routedMailbox -ne $expectedMailbox -and $routedMailbox -notmatch '^MBX:[0-9a-fA-F-]{36}@[0-9a-fA-F-]{36}$')
+        {
+            throw "Unexpected target mailbox in import/export URL."
+        }
+    }.GetNewClosure()
+    return InvokeGraphRequest $Method $Url $Body @{ MaxRedirects = $MaxRedirects; ValidateUrl = $validator }
+}
+
+function Get-AdminCollection([string]$Url, [hashtable]$Context)
+{
+    $seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    while ($Url)
+    {
+        $response = Invoke-AdminRequest "GET" $Url $null $Context
+        if (!$seen.Add($response.Url)) { throw "Repeated mailbox collection page: $($response.Url)" }
+        if ($null -eq $response.Data.PSObject.Properties["value"] -or $response.Data.value -isnot [array])
+        {
+            throw "Expected a mailbox collection at $($response.Url)."
+        }
+        foreach ($entry in $response.Data.value) { $entry }
+        $next = $response.Data.'@odata.nextLink'
+        $Url = if ($next) { ResolveGraphRequestUrl $next $response.Url } else { $null }
+    }
+}
+
+function Find-AdminFolder([string]$FolderPath, [hashtable]$Context, [bool]$Create)
+{
+    $path = $FolderPath.Trim('\')
+    if ([string]::IsNullOrWhiteSpace($path)) { throw "A folder path is required." }
+    $cache = GetCurrentFolderCache (Get-AdminMailboxUrl $Context)
+    $parts = $path -split '\\'
+    $base = Get-AdminMailboxUrl $Context
+    $currentPath = ""
+    $folder = $null
+    for ($i = 0; $i -lt $parts.Count; $i++)
+    {
+        $name = $parts[$i]
+        $currentPath = if ($currentPath) { "$currentPath\$name" } else { $name }
+        if ($cache.ContainsKey($currentPath)) { $folder = $cache[$currentPath]; continue }
+
+        $collectionUrl = if ($null -eq $folder) { "$base/folders" } else {
+            "$base/folders/$([Uri]::EscapeDataString([string]$folder.id))/childFolders"
+        }
+        $children = @(Get-AdminCollection $collectionUrl $Context)
+        if ($i -eq 0 -and $name -ieq "@MailboxRoot")
+        {
+            $parentId = @($children | Where-Object { $_.parentFolderId } | Select-Object -First 1).parentFolderId
+            if (!$parentId) { throw "Cannot resolve the mailbox root: no folder with a parentFolderId was returned." }
+            $folder = (Invoke-AdminRequest "GET" "$base/folders/$([Uri]::EscapeDataString([string]$parentId))" $null $Context).Data
+        }
+        else
+        {
+            $matches = @(if ($i -eq 0 -and $Context.Archive -and $name -ieq "Archive") {
+                $children | Where-Object { $_.displayName -ieq $name }
+            } elseif ($i -eq 0 -and $script:wellKnownFolderNames -contains $name) {
+                $children | Where-Object { $_.wellKnownName -ieq $name }
+            } else {
+                $children | Where-Object { $_.displayName -ieq $name }
+            })
+            if (!$matches.Count -and $i -eq 0 -and $script:wellKnownFolderNames -contains $name)
+            {
+                if ($Context.Archive -and $name -ieq "Archive")
+                {
+                    $matches = @($children | Where-Object { $_.wellKnownName -ieq $name })
+                }
+                else
+                {
+                    $matches = @($children | Where-Object { $_.displayName -ieq $name })
+                }
+            }
+            if ($matches.Count -gt 1) { Log "Multiple folders named '$name'; using the first match." Yellow }
+            if ($matches.Count) { $folder = $matches[0] }
+            elseif ($Create)
+            {
+                $body = @{ displayName = $name; type = "IPF.Note" } | ConvertTo-Json
+                $folder = (Invoke-AdminRequest "POST" $collectionUrl $body $Context 0).Data
+                Log "Created folder '$name' in mailbox $($Context.MailboxId)" Green
+            }
+            else
+            {
+                Log "Folder '$currentPath' not found in mailbox $($Context.MailboxId)" Red
+                return $null
+            }
+        }
+        if ([string]::IsNullOrWhiteSpace([string]$folder.id)) { throw "Folder '$currentPath' has no ID." }
+        $cache[$currentPath] = $folder
+    }
+    return $folder
+}
 
 # Well-known folder names from https://learn.microsoft.com/en-us/graph/api/resources/mailfolder?view=graph-rest-1.0
 $script:wellKnownFolderNames = @(
@@ -1001,6 +1394,34 @@ function ListItemsForExport($folderId, $folderName)
     LogVerbose "Retrieving items for export from folder: $folderName"
     
     $items = @()
+    if ($script:useAdminFolders)
+    {
+        $base = Get-AdminMailboxUrl $script:sourceContext
+        $url = "$base/folders/$([Uri]::EscapeDataString([string]$folderId))/items"
+        $dateFilter = Get-DateFilterForExport
+        if ($dateFilter) { $url += "?`$filter=$dateFilter" }
+        $seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        while ($url)
+        {
+            $page = Invoke-AdminRequest "GET" $url $null $script:sourceContext
+            if (!$seen.Add($page.Url)) { throw "Repeated item collection page: $($page.Url)" }
+            if ($null -eq $page.Data.PSObject.Properties["value"] -or $page.Data.value -isnot [array])
+            {
+                throw "Expected an item collection at $($page.Url)."
+            }
+            $itemsUrl = $page.Url.Split('?')[0]
+            foreach ($item in $page.Data.value)
+            {
+                if ($null -eq $item) { $item = [PSCustomObject]@{ id = $null } }
+                $item | Add-Member -NotePropertyName ExportItemsUrl -NotePropertyValue $itemsUrl
+                $items += $item
+            }
+            $next = $page.Data.'@odata.nextLink'
+            $url = if ($next) { ResolveGraphRequestUrl $next $page.Url } else { $null }
+        }
+        Log "Total items retrieved from '$folderName': $($items.Count)"
+        return $items
+    }
     # Use the correct mailbox export API endpoint
     # GET /admin/exchange/mailboxes/{mailboxId}/folders/{mailboxFolderId}/items
     $url = "https://graph.microsoft.com/beta/admin/exchange/mailboxes/$SourceMailbox/folders/$folderId/items"
@@ -1037,9 +1458,46 @@ function ListItemsForExport($folderId, $folderName)
 }
 
 # Function to export an item using the beta mailbox export API
-function ExportItem($folderId, $itemId)
+function ExportItem($folderId, $itemId, $itemsUrl)
 {
     LogVerbose "Exporting item: $itemId from folder: $folderId"
+
+    if ($script:useAdminFolders)
+    {
+        if (!$itemsUrl) { throw "The routed item collection URL is required for export." }
+        $metadataResponse = Invoke-AdminRequest "GET" "$itemsUrl/$([Uri]::EscapeDataString([string]$itemId))" $null $script:sourceContext
+        $metadata = $metadataResponse.Body
+        $routedPath = ([Uri]$metadataResponse.Url).AbsolutePath
+        if ($routedPath -notmatch '^/beta/admin/exchange/mailboxes/(?<mailbox>[^/]+)/folders(?:/[^/]+|\([^/]+\))/items(?:/[^/]+|\([^/]+\))$')
+        {
+            throw "Cannot determine the mailbox for the routed export item."
+        }
+        $routedMailbox = [Uri]::UnescapeDataString($Matches.mailbox)
+        $routedItemId = [string]$metadataResponse.Data.id
+        if (!$routedItemId) { throw "The exported item's metadata has no ID." }
+        $exportUrl = "https://graph.microsoft.com/beta/admin/exchange/mailboxes/$routedMailbox/exportItems"
+        $exportRequest = @{ ItemIds = @($routedItemId) } | ConvertTo-Json -Depth 10
+        $seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        while ($true)
+        {
+            if (!$seen.Add($exportUrl) -or $seen.Count -gt 10) { throw "Export item redirect loop or limit exceeded." }
+            $response = Invoke-AdminRequest "POST" $exportUrl $exportRequest $script:sourceContext
+            $results = @($response.Data.value)
+            if ($results.Count -ne 1 -or $null -eq $results[0]) { throw "Export returned an unexpected item response." }
+            $item = $results[0]
+            if ($item.Error.code -eq "ErrorArchiveFolderMovedPermanently")
+            {
+                if ([string]::IsNullOrWhiteSpace([string]$item.Error.message)) { throw "Export redirect has no URL." }
+                $exportUrl = ResolveGraphRequestUrl $item.Error.message $response.Url
+                continue
+            }
+            if ($item.Error -or [string]::IsNullOrEmpty([string]$item.data))
+            {
+                throw "Export failed for item ${itemId}: $($item.Error.code) $($item.Error.message)"
+            }
+            return @{ metadata = $metadata; exportData = $response.Body }
+        }
+    }
     
     # Stage 1: Get the item metadata
     # GET /admin/exchange/mailboxes/{mailboxId}/folders/{mailboxFolderId}/items/{mailboxItemId}
@@ -1212,9 +1670,15 @@ function ReadExportedItemFromFiles($dataFilePath)
 }
 
 # Function to import an item to a target mailbox
-function ImportItemToMailbox($targetMailbox, $folderId, $exportData)
+function ImportItemToMailbox($targetMailbox, $folderId, $exportData, $visitedMailboxes)
 {
     LogVerbose "Importing item to mailbox: $targetMailbox, folder: $folderId"
+    if ($null -eq $visitedMailboxes) { $visitedMailboxes = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase) }
+    if (!$visitedMailboxes.Add([string]$targetMailbox) -or $visitedMailboxes.Count -gt 10)
+    {
+        Log "Import mailbox redirect loop or limit exceeded for $targetMailbox" Red
+        return @{ Success = $false; DataSize = 0 }
+    }
     
     # Initialize result object
     $result = @{
@@ -1239,7 +1703,14 @@ function ImportItemToMailbox($targetMailbox, $folderId, $exportData)
         while ($importSessionAttempts -lt 3 -and !$sessionResult)
         {
             LogVerbose "Creating import session for folder: $folderId"        
-            $sessionResult = POST $createSessionUrl $sessionRequest
+            if ($script:useAdminFolders)
+            {
+                $sessionResult = (Invoke-AdminRequest "POST" $createSessionUrl $sessionRequest $script:targetContext 0).Body
+            }
+            else
+            {
+                $sessionResult = POST $createSessionUrl $sessionRequest
+            }
             if (!$sessionResult)
             {
                 LogVerbose "Failed to create import session on attempt $($importSessionAttempts + 1)"
@@ -1318,6 +1789,7 @@ function ImportItemToMailbox($targetMailbox, $folderId, $exportData)
             Body = $importBody
             ContentType = "application/json"
         }
+        if ($script:useAdminFolders) { $invokeParameters.MaximumRedirection = 0 }
                
         $maxRetries = 5
         $retryCount = 0
@@ -1388,15 +1860,14 @@ function ImportItemToMailbox($targetMailbox, $folderId, $exportData)
                             "HTTP $statusCode $statusDescription" | out-file $script:traceFile -Append
                         }
                         
-                        # Check for HTTP 409 Conflict (archive mailbox redirect)
-                        if ($statusCode -eq 409 -and $_.ErrorDetails.Message)
+                        # The service can report an auxiliary archive in a 308 or 409 response.
+                        if ($statusCode -in @(308, 409) -and $_.ErrorDetails.Message)
                         {
                             $errorObj = $_.ErrorDetails.Message | ConvertFrom-Json -ErrorAction SilentlyContinue
-                            if ($errorObj -and $errorObj.Message)
+                            $errorMessage = if ($errorObj.error.message) { $errorObj.error.message } else { $errorObj.Message }
+                            if ($errorMessage)
                             {
-                                # Check if the error message indicates an archive redirect
-                                # Expected format: "Invalid import session. The target session is expected in mailbox MBX:..."
-                                if ($errorObj.Message -match "The target session is expected in mailbox (MBX:[^\s\.\)]+)")
+                                if ($errorMessage -match 'The target session is expected in mailbox (MBX:[0-9a-fA-F-]{36}@[0-9a-fA-F-]{36})')
                                 {
                                     $redirectMailboxId = $matches[1]
                                     $isArchiveRedirect = $true
@@ -1488,6 +1959,11 @@ function ImportItemToMailbox($targetMailbox, $folderId, $exportData)
                 # Handle archive mailbox redirect (HTTP 409)
                 if ($isArchiveRedirect -and $redirectMailboxId)
                 {
+                    if ($script:targetContext.Tenant -and $redirectMailboxId -notmatch "@$([Regex]::Escape($script:targetContext.Tenant))$")
+                    {
+                        Log "Rejected import redirect to a different tenant: $redirectMailboxId" Red
+                        return $result
+                    }
                     Log "Recreating import session for auxiliary archive mailbox: $redirectMailboxId" Yellow
                     
                     if ($TraceGraphCalls)
@@ -1497,7 +1973,7 @@ function ImportItemToMailbox($targetMailbox, $folderId, $exportData)
                     }
                     
                     # Retry the entire import process with the correct mailbox ID
-                    return ImportItemToMailbox $redirectMailboxId $folderId $exportData
+                    return ImportItemToMailbox $redirectMailboxId $folderId $exportData $visitedMailboxes
                 }
                 
                 # Handle retry logic for throttling
@@ -1584,6 +2060,18 @@ function ImportItemToMailbox($targetMailbox, $folderId, $exportData)
 function GetChildFolders($folderId, $folderPath)
 {
     LogVerbose "Getting child folders from: $folderPath"
+
+    if ($script:useAdminFolders)
+    {
+        $base = Get-AdminMailboxUrl $script:sourceContext
+        $url = "$base/folders/$([Uri]::EscapeDataString([string]$folderId))/childFolders"
+        foreach ($folder in @(Get-AdminCollection $url $script:sourceContext))
+        {
+            if (!$folder.id -or !$folder.displayName) { throw "A child folder is missing its ID or display name." }
+            @{ id = $folder.id; displayName = $folder.displayName; path = "$folderPath\$($folder.displayName)" }
+        }
+        return
+    }
     
     $childFolders = @()
     $url = "$($script:graphBaseUrl)mailFolders/$folderId/childFolders"
@@ -1635,15 +2123,16 @@ function ProcessFolderAndSubfolders($folderPath)
 {
     Log "Processing folder: $folderPath"
     
-    $folder = FindFolder $folderPath $SourceMailbox
+    $folder = if ($script:useAdminFolders) { Find-AdminFolder $folderPath $script:sourceContext $false } else { FindFolder $folderPath $SourceMailbox }
     if (!$folder)
     {
+        if ($script:useAdminFolders) { throw "Source folder '$folderPath' was not found." }
         Log "Skipping folder '$folderPath' - not found" Yellow
         return
     }
     
     # Process messages in this folder
-    $messages = ListItemsForExport $folder.id $folderPath
+    $messages = @(ListItemsForExport $folder.id $folderPath)
     
     if ($messages.Count -gt 0)
     {
@@ -1656,7 +2145,11 @@ function ProcessFolderAndSubfolders($folderPath)
             LogVerbose "Validating target folder in mailbox: $TargetMailbox"
             
             # Use FindOrCreateFolder if CreateFolders is set, otherwise use FindFolder
-            if ($CreateFolders)
+            if ($script:useAdminFolders)
+            {
+                $targetFolder = Find-AdminFolder $folderPath $script:targetContext $CreateFolders.IsPresent
+            }
+            elseif ($CreateFolders)
             {
                 $targetFolder = FindOrCreateFolder $folderPath $TargetMailbox
             }
@@ -1680,15 +2173,37 @@ function ProcessFolderAndSubfolders($folderPath)
         $exportFailedCount = 0
         $importSuccessCount = 0
         $importFailedCount = 0
+        if ($script:useAdminFolders -and ![string]::IsNullOrEmpty($TargetMailbox) -and !$targetFolder)
+        {
+            $importFailedCount = $messages.Count
+            $script:statistics.ImportFailed += $messages.Count
+        }
         $saveSuccessCount = 0
         $saveFailedCount = 0
         
         foreach ($message in $messages)
         {
             LogVerbose "Processing message: (Received: $($message.receivedDateTime))"
-            
+            if ([string]::IsNullOrWhiteSpace([string]$message.id))
+            {
+                $exportFailedCount++
+                $script:statistics.ExportFailed++
+                Log "Failed to export an item in '$folderPath': the item has no ID." Red
+                continue
+            }
+
             # Export the message content (two-stage process: metadata + data)
-            $exportResult = ExportItem $folder.id $message.id
+            $exportErrorLogged = $false
+            try
+            {
+                $exportResult = ExportItem $folder.id $message.id $message.ExportItemsUrl
+            }
+            catch
+            {
+                $exportResult = $null
+                $exportErrorLogged = $true
+                Log "Failed to export message $($message.id) in '${folderPath}': $($_.Exception.Message)" Red
+            }
             
             if ($exportResult)
             {
@@ -1698,7 +2213,15 @@ function ProcessFolderAndSubfolders($folderPath)
                 # Save to file system if ExportPath is specified
                 if (![String]::IsNullOrEmpty($ExportPath))
                 {
-                    $saved = SaveExportedItemToFiles $exportResult $message.id $folderPath $message.receivedDateTime
+                    try
+                    {
+                        $saved = SaveExportedItemToFiles $exportResult $message.id $folderPath $message.receivedDateTime
+                    }
+                    catch
+                    {
+                        $saved = $false
+                        Log "Failed to save message $($message.id) in '${folderPath}': $($_.Exception.Message)" Red
+                    }
                     if ($saved)
                     {
                         $saveSuccessCount++
@@ -1714,7 +2237,18 @@ function ProcessFolderAndSubfolders($folderPath)
                 # Import to target mailbox if folder validation succeeded
                 if ($targetFolder)
                 {
-                    $importResult = ImportItemToMailbox $TargetMailbox $targetFolder.id $exportResult.exportData
+                    $importMailbox = if ($script:useAdminFolders) { $script:targetContext.MailboxId } else { $TargetMailbox }
+                    $importErrorLogged = $false
+                    try
+                    {
+                        $importResult = ImportItemToMailbox $importMailbox $targetFolder.id $exportResult.exportData
+                    }
+                    catch
+                    {
+                        $importResult = $null
+                        $importErrorLogged = $true
+                        Log "Failed to import message $($message.id) in '${folderPath}': $($_.Exception.Message)" Red
+                    }
                     if ($importResult.Success)
                     {
                         $importSuccessCount++
@@ -1725,7 +2259,7 @@ function ProcessFolderAndSubfolders($folderPath)
                     {
                         $importFailedCount++
                         $script:statistics.ImportFailed++
-                        Log "Failed to import message $($message.id) to target mailbox" Red
+                        if (!$importErrorLogged) { Log "Failed to import message $($message.id) to target mailbox" Red }
                     }
                 }
             }
@@ -1733,7 +2267,7 @@ function ProcessFolderAndSubfolders($folderPath)
             {
                 $exportFailedCount++
                 $script:statistics.ExportFailed++
-                Log "Failed to export message $($message.id)" Red
+                if (!$exportErrorLogged) { Log "Failed to export message $($message.id)" Red }
             }
         }
         
@@ -1765,7 +2299,7 @@ function ProcessFolderAndSubfolders($folderPath)
     # Process subfolders if IncludeSubfolders is specified
     if ($IncludeSubfolders)
     {
-        $childFolders = GetChildFolders $folder.id $folderPath
+        $childFolders = @(GetChildFolders $folder.id $folderPath)
         
         if ($childFolders.Count -gt 0)
         {
@@ -1856,7 +2390,11 @@ function ImportFromFileSystem()
         
         # Find or create the target folder
         $targetFolder = $null
-        if ($CreateFolders)
+        if ($script:useAdminFolders)
+        {
+            $targetFolder = Find-AdminFolder $folderPath $script:targetContext $CreateFolders.IsPresent
+        }
+        elseif ($CreateFolders)
         {
             $targetFolder = FindOrCreateFolder $folderPath $TargetMailbox
         }
@@ -1883,7 +2421,17 @@ function ImportFromFileSystem()
             LogVerbose "Importing file: $($file.FullName)"
             
             # Read the exported item from files
-            $exportedItem = ReadExportedItemFromFiles $file.FullName
+            try
+            {
+                $exportedItem = ReadExportedItemFromFiles $file.FullName
+            }
+            catch
+            {
+                Log "Failed to read exported item from $($file.FullName): $($_.Exception.Message)" Red
+                $importFailedCount++
+                $script:statistics.ImportFailed++
+                continue
+            }
             
             if (-not $exportedItem)
             {
@@ -1912,7 +2460,18 @@ function ImportFromFileSystem()
             }
             
             # Validate date range before importing
-            if (-not (Test-ItemDateWithinRange $exportedItem.metadata))
+            try
+            {
+                $withinRange = Test-ItemDateWithinRange $exportedItem.metadata
+            }
+            catch
+            {
+                Log "Failed to validate item $($file.FullName): $($_.Exception.Message)" Red
+                $importFailedCount++
+                $script:statistics.ImportFailed++
+                continue
+            }
+            if (-not $withinRange)
             {
                 LogVerbose "Item does not meet date criteria, skipping: $($file.Name)"
                 continue
@@ -1921,7 +2480,18 @@ function ImportFromFileSystem()
             LogVerbose "Importing message: (Received: $receivedDateTime)"
             
             # Import the item to the target mailbox
-            $importResult = ImportItemToMailbox $TargetMailbox $targetFolder.id $exportedItem.exportData
+            $importMailbox = if ($script:useAdminFolders) { $script:targetContext.MailboxId } else { $TargetMailbox }
+            try
+            {
+                $importResult = ImportItemToMailbox $importMailbox $targetFolder.id $exportedItem.exportData
+            }
+            catch
+            {
+                Log "Failed to import $($file.FullName): $($_.Exception.Message)" Red
+                $importFailedCount++
+                $script:statistics.ImportFailed++
+                continue
+            }
             
             if ($importResult.Success)
             {
@@ -1989,6 +2559,18 @@ function ImportFromFileSystem()
 
 # Cache for folder paths and their IDs (per mailbox)
 $script:folderCaches = @{}
+$script:useAdminFolders = $SourceArchive.IsPresent -or $TargetArchive.IsPresent
+$script:sourceContext = $null
+$script:targetContext = $null
+if ($defaultTargetMailbox) { Log "No target mailbox or export path specified; copying to the primary mailbox of $SourceMailbox." }
+if ($SourceArchive -and [string]::IsNullOrWhiteSpace($SourceMailbox)) { throw "SourceMailbox is required with SourceArchive." }
+if ($TargetArchive -and [string]::IsNullOrWhiteSpace($TargetMailbox)) { throw "TargetMailbox is required with TargetArchive." }
+if ($script:useAdminFolders)
+{
+    if (![string]::IsNullOrEmpty($ImportPath) -and $SourceArchive) { throw "SourceArchive cannot be used when importing from the file system." }
+    if ([string]::IsNullOrEmpty($ImportPath)) { $script:sourceContext = Get-MailboxContext $SourceMailbox $SourceArchive.IsPresent }
+    if (![string]::IsNullOrEmpty($TargetMailbox)) { $script:targetContext = Get-MailboxContext $TargetMailbox $TargetArchive.IsPresent }
+}
 
 # Global statistics tracking
 $script:statistics = @{
@@ -2026,7 +2608,8 @@ else
             # Using specific mailbox (email address or user ID)
             $script:graphBaseUrl = "https://graph.microsoft.com/v1.0/users/$SourceMailbox/"
         }
-        Log "Using source mailbox: $SourceMailbox"
+        $sourceLocation = if ($SourceArchive) { "online archive" } else { "primary mailbox" }
+        Log "Using source mailbox: $SourceMailbox ($sourceLocation)"
     }
     
     # Process each folder specified in $Folders parameter
